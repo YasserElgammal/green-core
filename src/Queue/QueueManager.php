@@ -127,7 +127,12 @@ final class QueueManager
         $connection = Database::getConnection($connectionName);
         $table = $config['table'] ?? 'queue_jobs';
 
-        return new DatabaseDriver($connection, $table);
+        return new DatabaseDriver(
+            $connection,
+            $table,
+            $config['quarantine_table'] ?? 'queue_quarantine',
+            max(1, (int) ($config['lease_seconds'] ?? 90)),
+        );
     }
 
     private function createSyncDriver(array $config): QueueDriverInterface

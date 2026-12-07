@@ -6,6 +6,7 @@ use PDO;
 use PHPUnit\Framework\TestCase;
 use YasserElgammal\Green\Database\Migrations\MigrationRepository;
 use YasserElgammal\Green\Database\Migrations\MigrationRunner;
+use YasserElgammal\Green\Database\Schema\Schema;
 
 final class MigrationRunnerTest extends TestCase
 {
@@ -51,6 +52,31 @@ PHP);
         self::assertSame([$file], $runner->rollback());
         self::assertSame(1, \CreateTestWidgetsTable::$downCalls);
         self::assertSame('pending', $runner->status()[$file]);
+    }
+
+    public function test_runner_installs_the_packaged_queue_quarantine_migration(): void
+    {
+        $file = '2026_12_07_000001_install_green_queue_quarantine';
+        file_put_contents($this->directory . '/' . $file . '.php', <<<'PHP'
+<?php
+use YasserElgammal\Green\Database\Migrations\Migration;
+use YasserElgammal\Green\Queue\Migrations\CreateQueueQuarantineTable;
+
+final class InstallGreenQueueQuarantine extends Migration
+{
+    public function up(): void { (new CreateQueueQuarantineTable())->up(); }
+    public function down(): void { (new CreateQueueQuarantineTable())->down(); }
+}
+PHP);
+
+        $pdo = new PDO('sqlite::memory:');
+        Schema::setPdo($pdo);
+        $runner = new MigrationRunner($pdo, $this->directory, new InMemoryMigrationRepository($pdo));
+        $runner->setDryRun(false);
+
+        self::assertSame([$file], $runner->run());
+        self::assertSame(0, (int) $pdo->query('SELECT COUNT(*) FROM queue_quarantine')->fetchColumn());
+        self::assertSame([], $runner->run());
     }
 
     public function test_runner_rejects_a_missing_migrations_directory(): void

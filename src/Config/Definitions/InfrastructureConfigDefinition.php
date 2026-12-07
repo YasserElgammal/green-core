@@ -32,6 +32,8 @@ final class InfrastructureConfigDefinition implements ConfigDefinitionInterface
                     'database' => [
                         'driver' => 'database',
                         'table' => 'queue_jobs',
+                        'quarantine_table' => 'queue_quarantine',
+                        'lease_seconds' => 90,
                         'connection' => null,
                     ],
                 ],

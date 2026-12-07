@@ -997,6 +997,8 @@ graph TD
     C -->|Stores / Executes| D[Job Data]
     E[Worker] -->|Constructor Injection| B
     E -->|pop & handle| C
+    E -->|terminal failure| Q[Green Queue Quarantine]
+    Q -->|queue:revive| C
 ```
 
 | Component | Role |
@@ -1004,7 +1006,9 @@ graph TD
 | [`QueueManager`](../src/Queue/QueueManager.php) | Central entry point. Manages connection resolution and payload serialization (`encode`/`decode`). |
 | [`QueueDriverInterface`](../src/Queue/Contracts/QueueDriverInterface.php) | Contract for queue stores (`push`, `pop`, `delete`, `release`). |
 | [`JobInterface`](../src/Queue/Contracts/JobInterface.php) | Explicit contract for all jobs (`handle`, `maxAttempts`, `retryDelay`). |
-| [`Worker`](../src/Queue/Worker.php) | An independent, injectable tool that pulls jobs from the driver and processes them. |
+| [`Worker`](../src/Queue/Worker.php) | Pulls jobs and produces one explicit [`QueuePulse`](../src/Queue/QueuePulse.php) per heartbeat. |
+| [`QuarantineDriverInterface`](../src/Queue/Contracts/QuarantineDriverInterface.php) | Optional durable-driver capability for atomically isolating, inspecting, reviving, and discarding exhausted jobs. |
+| [`DatabaseDriver`](../src/Queue/Drivers/DatabaseDriver.php) | Uses reclaimable leases rather than permanent reservations. An abandoned reservation becomes eligible after `lease_seconds`. |
 
 ### Design Decisions
 
@@ -1012,6 +1016,10 @@ graph TD
 - **No Payload Class:** Serialization logic (`class` name and serialized object) is handled internally by the `QueueManager`, keeping the database schema generic.
 - **Explicit Jobs:** Jobs must implement `JobInterface`. There is no magic `ShouldQueue` trait.
 - **Constructor Injection:** The system expects you to inject `QueueManager` and `Worker` where needed (Controllers, Console Commands), rather than resolving them from a global helper or `$app` container.
+- **Pulse, not hidden state:** `Worker::pulse()` returns `idle`, `completed`, `deferred`, `quarantined`, or `discarded`, including the relevant identifiers and attempt metadata. The legacy boolean `processNext()` remains available.
+- **Green Queue Quarantine:** Exhausted jobs on capable drivers are never silently deleted. The live-row removal and quarantine insert occur in one database transaction with a stable error fingerprint.
+- **Leased claims:** Database jobs abandoned by a crashed worker are reclaimable after the configured lease, within the job's attempt limit. A worker that loses its reservation reports `lease_lost` when it tries to acknowledge, release, or quarantine the job. Applications should set `lease_seconds` above their longest expected job runtime.
+- **Acknowledgement boundary:** A storage failure while acknowledging successful work is not counted as an application failure and does not consume the job's recovery policy.
 
 ### Dispatching a Job
 
@@ -1028,6 +1036,53 @@ class UserController
         $this->queue->dispatch(new SendWelcomeEmail($user));
     }
 }
+```
+
+### Operating Quarantine
+
+The database connection uses `queue_jobs` for live work and `queue_quarantine`
+for isolated work by default. Before starting updated workers, add
+`database/migrations/2026_12_07_000001_install_green_queue_quarantine.php`
+to the application and run `php green migrate`:
+
+```php
+<?php
+
+use YasserElgammal\Green\Database\Migrations\Migration;
+use YasserElgammal\Green\Queue\Migrations\CreateQueueQuarantineTable;
+
+final class InstallGreenQueueQuarantine extends Migration
+{
+    public function up(): void
+    {
+        (new CreateQueueQuarantineTable())->up();
+    }
+
+    public function down(): void
+    {
+        (new CreateQueueQuarantineTable())->down();
+    }
+}
+```
+
+Keep the existing `queue_jobs` table on upgrades. For a fresh installation,
+register `CreateQueueJobsTable` in the same way. Run the migration against
+the database used by the queue connection. Adapt the migration if you configured
+a custom quarantine table name.
+
+Inspect and revive records explicitly:
+
+```shell
+php green queue:quarantine --connection=database
+php green queue:quarantine --connection=database --queue=emails --limit=20
+php green queue:revive 17 --connection=database
+php green queue:revive 17 --connection=database --queue=priority
+```
+
+`revive` creates a new live identifier, resets the attempt count, and removes
+the quarantine record in the same transaction. Quarantine records retain the
+original payload, job type, error type/message, attempt count, time, and a
+SHA-256 failure fingerprint for grouping recurring faults.
 
 ---
 
