@@ -2,6 +2,69 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Added
+
+- Added protected model attribute getter and setter hooks using single-value methods such as `getFirstName()` and `setEmail()`, with cached method resolution and support for inherited hooks.
+- Added `Model::getRaw()`, `fillRaw()`, and `toRawArray()` for accessing and persisting stored values without applying attribute hooks.
+- Added `Model::setRelation()` to attach eagerly loaded relations, including null and empty collections, with precedence over attribute hooks.
+- Added the Mail subsystem with container-owned `Mailer` and `MailerInterface`, `MailServiceProvider`, and the `mailer()` helper.
+- Added `PendingMail` for composing recipients, sender, CC/BCC, reply-to, subjects, Twig HTML and text templates, raw bodies, file and in-memory attachments, and custom Symfony Email callbacks.
+- Added immediate and callback-configured raw email sending, transport replacement, and `Mailer::fake()` with an in-memory `ArrayTransport` for inspecting sent messages.
+- Added explicit task scheduling through `Schedule`, `ScheduledTask`, `ScheduleRunner`, and `SchedulingServiceProvider`, supporting callbacks, console commands, and queue jobs.
+- Added a five-field cron parser with due checks and next-run calculation, frequency helpers, per-task timezones, names, descriptions, and `when()` / `skip()` predicates.
+- Added optional overlap prevention through `MutexInterface`, an in-memory mutex, and a best-effort single-host cache mutex, with configurable lock expiration.
+- Added `TaskRunResult` outcomes, per-task failure isolation, and lifecycle signals for scheduled tasks starting, finishing, failing, and being skipped.
+- Added `schedule:run` and `schedule:list` console commands for executing due tasks and inspecting registered schedules.
+- Added Green Queue Quarantine with transactional isolation of exhausted jobs, retained payloads and error details, SHA-256 failure fingerprints, and `QuarantineRecord` inspection results.
+- Added the optional `QuarantineDriverInterface` capability for quarantining, listing, reviving, and permanently discarding isolated jobs.
+- Added `queue:quarantine` and `queue:revive` commands with connection and queue selection. Revival consumes the quarantine record and creates a new live job with a reset attempt count in one transaction.
+- Added `CreateQueueQuarantineTable` for installing the default `queue_quarantine` table.
+- Added `Worker::pulse()`, `QueuePulse`, and the string-backed `QueueStatus` enum with `idle`, `completed`, `deferred`, `quarantined`, `discarded`, and `lease_lost` outcomes.
+- Added database queue lease recovery with configurable `lease_seconds` and `quarantine_table` connection settings, defaulting to 90 seconds and `queue_quarantine`.
+- Added attempt-scoped acknowledgements and releases through `LeasedQueueDriverInterface`, with `LeaseLostException` for stale reservations.
+- Added graceful worker shutdown after the current job on SIGTERM and SIGINT where PCNTL is available.
+- Added regression coverage for model hooks, raw persistence and relation matching, mail composition and fake transports, cron scheduling and overlap controls, quarantine commands, abandoned reservations, stale workers, revival, and attempt exhaustion.
+- Added PHPStan and PHP CS Fixer development dependencies and configuration, plus Composer scripts `analyse`, `format:check`, `format`, and `check`. PHPStan currently runs at level 1.
+- Expanded internal architecture documentation for model attributes, Mail, Scheduling, and Queue operation and migration setup.
+
+### Changed
+
+- Model construction, `fill()`, `set()`, and property assignment now apply supported setter hooks. Reads, `toArray()`, and JSON serialization apply supported getter hooks.
+- Table hydration, generated identifiers and timestamps, and insert/update persistence use raw stored values. Relation loaders match raw keys and attach results through `setRelation()`.
+- `Table::paginate()` and `paginateFromBuilder()` use the explicit page argument, clamped to at least 1, instead of reading `$_GET['page']`.
+- `EmailChannel` now uses the real mail notification transport through `MailChannel` and requires `MailConfig`.
+- `SMSChannel` now implements the notification channel signature and throws a configuration exception until an application supplies a real SMS transport.
+- `CsrfConfig` is now final and exposes typed readonly properties while retaining its getter methods.
+- Validation, CSRF token mismatch, and IncludeQuery exceptions expose diagnostic data through public readonly properties while retaining existing accessors.
+- `Database\Schema\Column::__construct()` is now final.
+- Composer now explicitly requires `ext-json` and `ext-pdo`, and the Twig dependency constraint is `^3.31.1`.
+- Updated PHPUnit configuration and ignored files for test caches and coverage artifacts.
+
+### Fixed
+
+- Database queue creation now passes the Doctrine DBAL connection expected by `DatabaseDriver`.
+- Queue acknowledgement failures after successful execution propagate as storage errors instead of entering job retry handling.
+- Reclaimed database jobs cannot execute beyond `maxAttempts()`.
+- Stale workers cannot acknowledge, release, or quarantine a job claimed by a newer attempt. Claim updates also recheck availability and the observed attempt count.
+- Concurrent revival requires successfully consuming exactly one quarantine record before inserting the live job.
+- Simplified IncludeQuery select validation to remove an unreachable empty-array condition.
+
+### Security
+
+- Queue payload decoding validates the declared job class and serialized data, restricts unserialization to the job class, supported date/time classes, and explicitly configured `queue.allowed_payload_classes`, and verifies the decoded object's exact class.
+- The sync queue driver now uses the same validated payload decoder and class allowlist as worker-backed queues.
+
+### Upgrade Notes
+
+- Register the packaged `CreateQueueQuarantineTable` migration through an application migration in `database/migrations`, then run `php green migrate` before starting updated database workers. Preserve the existing live-job table on upgrades and adapt the migration for a custom quarantine table name. The architecture guide includes a registration example.
+- Set `lease_seconds` above the longest expected job runtime. Jobs should tolerate repeated execution if a worker stops after completing work but before acknowledging it.
+- Add application payload object classes to `queue.allowed_payload_classes` when queued jobs contain objects outside the built-in date/time allowlist.
+- Review existing protected single-argument `getX()` and `setX()` model methods, as matching attribute names now activate these hooks. Custom relation loaders should use raw keys and `setRelation()`.
+- Pass the request's desired page explicitly to Table pagination methods.
+- Update custom notification channel usage for the `EmailChannel` constructor and `SMSChannel` contract. Subclasses of `CsrfConfig` and overrides of the Column constructor require adjustment.
+
 ## [3.1.0] - 2026-10-24
 
 ### Added
