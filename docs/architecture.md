@@ -107,7 +107,7 @@ Semantic configuration validation is intentionally not part of this release.
 PHP sources must return arrays and mapped environment values are cast by their
 source definitions, but domain constraints such as port ranges or email formats
 remain the responsibility of the consuming subsystem. The proposed future design
-is preserved in the [future configuration validation plan](plans/config-validation.md).
+will be addressed in a future configuration validation design.
 
 #### Main components
 
@@ -997,6 +997,8 @@ graph TD
     C -->|Stores / Executes| D[Job Data]
     E[Worker] -->|Constructor Injection| B
     E -->|pop & handle| C
+    E -->|terminal failure| Q[Green Queue Quarantine]
+    Q -->|queue:revive| C
 ```
 
 | Component | Role |
@@ -1004,7 +1006,9 @@ graph TD
 | [`QueueManager`](../src/Queue/QueueManager.php) | Central entry point. Manages connection resolution and payload serialization (`encode`/`decode`). |
 | [`QueueDriverInterface`](../src/Queue/Contracts/QueueDriverInterface.php) | Contract for queue stores (`push`, `pop`, `delete`, `release`). |
 | [`JobInterface`](../src/Queue/Contracts/JobInterface.php) | Explicit contract for all jobs (`handle`, `maxAttempts`, `retryDelay`). |
-| [`Worker`](../src/Queue/Worker.php) | An independent, injectable tool that pulls jobs from the driver and processes them. |
+| [`Worker`](../src/Queue/Worker.php) | Pulls jobs and produces one explicit [`QueuePulse`](../src/Queue/QueuePulse.php) per heartbeat. |
+| [`QuarantineDriverInterface`](../src/Queue/Contracts/QuarantineDriverInterface.php) | Optional durable-driver capability for atomically isolating, inspecting, reviving, and discarding exhausted jobs. |
+| [`DatabaseDriver`](../src/Queue/Drivers/DatabaseDriver.php) | Uses reclaimable leases rather than permanent reservations. An abandoned reservation becomes eligible after `lease_seconds`. |
 
 ### Design Decisions
 
@@ -1012,6 +1016,10 @@ graph TD
 - **No Payload Class:** Serialization logic (`class` name and serialized object) is handled internally by the `QueueManager`, keeping the database schema generic.
 - **Explicit Jobs:** Jobs must implement `JobInterface`. There is no magic `ShouldQueue` trait.
 - **Constructor Injection:** The system expects you to inject `QueueManager` and `Worker` where needed (Controllers, Console Commands), rather than resolving them from a global helper or `$app` container.
+- **Pulse, not hidden state:** `Worker::pulse()` returns `idle`, `completed`, `deferred`, `quarantined`, or `discarded`, including the relevant identifiers and attempt metadata. The legacy boolean `processNext()` remains available.
+- **Green Queue Quarantine:** Exhausted jobs on capable drivers are never silently deleted. The live-row removal and quarantine insert occur in one database transaction with a stable error fingerprint.
+- **Leased claims:** Database jobs abandoned by a crashed worker are reclaimable after the configured lease, within the job's attempt limit. A worker that loses its reservation reports `lease_lost` when it tries to acknowledge, release, or quarantine the job. Applications should set `lease_seconds` above their longest expected job runtime.
+- **Acknowledgement boundary:** A storage failure while acknowledging successful work is not counted as an application failure and does not consume the job's recovery policy.
 
 ### Dispatching a Job
 
@@ -1026,6 +1034,202 @@ class UserController
     {
         // Explicit dispatch via the manager
         $this->queue->dispatch(new SendWelcomeEmail($user));
+    }
+}
+```
+
+### Operating Quarantine
+
+The database connection uses `queue_jobs` for live work and `queue_quarantine`
+for isolated work by default. Before starting updated workers, add
+`database/migrations/2026_12_07_000001_install_green_queue_quarantine.php`
+to the application and run `php green migrate`:
+
+```php
+<?php
+
+use YasserElgammal\Green\Database\Migrations\Migration;
+use YasserElgammal\Green\Queue\Migrations\CreateQueueQuarantineTable;
+
+final class InstallGreenQueueQuarantine extends Migration
+{
+    public function up(): void
+    {
+        (new CreateQueueQuarantineTable())->up();
+    }
+
+    public function down(): void
+    {
+        (new CreateQueueQuarantineTable())->down();
+    }
+}
+```
+
+Keep the existing `queue_jobs` table on upgrades. For a fresh installation,
+register `CreateQueueJobsTable` in the same way. Run the migration against
+the database used by the queue connection. Adapt the migration if you configured
+a custom quarantine table name.
+
+Inspect and revive records explicitly:
+
+```shell
+php green queue:quarantine --connection=database
+php green queue:quarantine --connection=database --queue=emails --limit=20
+php green queue:revive 17 --connection=database
+php green queue:revive 17 --connection=database --queue=priority
+```
+
+`revive` creates a new live identifier, resets the attempt count, and removes
+the quarantine record in the same transaction. Quarantine records retain the
+original payload, job type, error type/message, attempt count, time, and a
+SHA-256 failure fingerprint for grouping recurring faults.
+
+---
+
+## 21. Mail Subsystem Architecture
+
+The `Mail` subsystem provides an expressive, fluent interface for sending emails with native Twig template rendering, backed by Symfony Mailer.
+
+### Architecture
+
+```
+mailer() / Mailer (injectable service)
+  └── PendingMail (fluent builder)
+        ├── view('template', data) → Twig via View::render()
+        ├── to() / cc() / bcc() / replyTo()
+        ├── subject() / html() / text()
+        └── attach() / attachData()
+  └── Transport (SMTP via DSN, or ArrayTransport for testing)
+```
+
+| Component | Role |
+|---|---|
+| [`MailerInterface`](../src/Mail/MailerInterface.php) | Primary mailer contract: `to`, `from`, `view`, `send`, `raw`, `fake`. |
+| [`Mailer`](../src/Mail/Mailer.php) | Central service registered as a singleton. Manages Symfony Mailer instance, default SMTP transport from `MailConfig`, and in-memory test transport. |
+| [`PendingMail`](../src/Mail/PendingMail.php) | Fluent builder for composing recipients, subjects, Twig views (`view()`), text alternatives (`textView()`), attachments, and Symfony Email hooks (`with()`). |
+| [`ArrayTransport`](../src/Mail/Transports/ArrayTransport.php) | In-memory transport for testing that records sent messages and offers assertions (`hasSentTo`, `emails`, `count`). |
+| [`MailServiceProvider`](../src/Providers/MailServiceProvider.php) | Binds `Mailer` and `MailerInterface` to the application container. |
+| `mailer()` | Global helper function resolving `Mailer` or returning a `PendingMail` when passed a recipient. |
+
+### Sending an Email with Twig Template
+
+```php
+// Using the mailer() helper:
+mailer('user@example.com', 'Jane Doe')
+    ->subject('Welcome to Green Framework')
+    ->view('emails/welcome', ['user' => $user])
+    ->send();
+
+// Or starting fluently from view:
+mailer()
+    ->to('user@example.com')
+    ->subject('Password Reset')
+    ->view('emails/reset-password', ['token' => $token])
+    ->textView('emails/reset-password-text', ['token' => $token])
+    ->send();
+```
+
+### Testing Emails
+
+```php
+$fake = mailer()->fake();
+
+// Execute action that sends mail...
+
+$this->assertCount(1, $fake);
+$this->assertTrue($fake->hasSentTo('user@example.com'));
+```
+```
+
+
+### Model attribute getters and setters
+
+Models remain DTOs; Table / GreenQuery own all persistence. Define protected,
+non-static methods accepting one stored/incoming value:
+
+```php
+protected function setEmail(?string $value): ?string
+{
+    return $value === null ? null : strtolower(trim($value));
+}
+
+protected function getFullName(?string $value): ?string
+{
+    return $value === null ? null : ucwords($value);
+}
+```
+
+`first_name` resolves to `getFirstName` / `setFirstName`. Resolution (including
+missing hooks) is cached per concrete model class and attribute; inherited
+protected hooks work. Public/private/static methods and framework metadata
+methods are not hooks. No Attribute object or service resolution is involved.
+
+Setters run on construction, `fill()`, `set()`, and property assignment before
+raw state is stored and compared for dirtiness. Getters run on existing
+attributes through `get()`, property reads, `toArray()`, and JSON serialization.
+They do not run for missing attributes or create computed output keys. Null is
+passed to hooks, so declare nullable parameters when null is supported.
+Without hooks, existing null/default and missing-attribute behavior remains.
+`isset()` continues to check raw presence. Hooks must be pure transformations:
+they must not query, load relations, persist, perform I/O, or mutate model state.
+The framework adds no such side effects; application hook bodies remain the
+application author's responsibility.
+
+Database hydration uses `fillRaw()` and `syncOriginal()` to preserve persisted
+values exactly and bypass setters. Explicit application assignments still use
+setters. `getOriginal()`, dirty tracking, primary-key lookup, and `toRawArray()`
+use stored values without getters. Table inserts use `toRawArray()`; updates use
+raw dirty values. Generated database primary keys bypass setters as well.
+Consequently, formatting a value for output cannot change persistence state.
+`fillRaw()` merges values without resetting the original snapshot; use
+`syncOriginal()` explicitly when establishing a baseline.
+
+Relation loaders attach already fetched values with `setRelation()` in the
+existing attribute storage. Loaded relations take precedence over hooks,
+including null and empty arrays, and serialize recursively as before. Custom
+relation loaders should use this method too. Reading attributes never initiates
+relation loading. No migration is required for models without hooks; existing
+protected single-argument get/set methods matching attribute names now opt into
+this convention and should be reviewed when adopting the feature.
+
+
+---
+
+## 24. Scheduling Subsystem Architecture
+
+The `Scheduling` subsystem (`src/Scheduling`) provides explicit, code-first task scheduling without implicit file discovery.
+
+### Architecture
+
+| Component | Role |
+|---|---|
+| [`Schedule`](../src/Scheduling/Schedule.php) | Application-owned singleton registry for registering callbacks (`call()`), console commands (`command()`), and queue jobs (`job()`). |
+| [`ScheduledTask`](../src/Scheduling/ScheduledTask.php) | Fluent task definition holding the 5-field cron expression, timezone, `when()`/`skip()` predicates, and `withoutOverlapping()` lock settings. |
+| [`CronExpression`](../src/Scheduling/CronExpression.php) | Self-contained 5-field cron parser (`minute hour day-of-month month day-of-week`) with `isDue()` and `nextRunDate()`. |
+| [`ScheduleRunner`](../src/Scheduling/ScheduleRunner.php) | Evaluates due tasks for an explicit `DateTimeImmutable`, enforces `MutexInterface`, isolates failures per task, and emits `LifecycleSignals`. |
+| [`MutexInterface`](../src/Scheduling/Contracts/MutexInterface.php) | Narrow lock contract implemented by [`CacheMutex`](../src/Scheduling/Mutex/CacheMutex.php) (best-effort single-host cache lock) and [`InMemoryMutex`](../src/Scheduling/Mutex/InMemoryMutex.php). |
+| [`SchedulingServiceProvider`](../src/Providers/SchedulingServiceProvider.php) | Registers `MutexInterface`, `Schedule`, and `ScheduleRunner` as application singletons. |
+| `schedule:run` / `schedule:list` | Console commands registered in [`Console\Kernel`](../src/Console/Kernel.php) for running due tasks and inspecting the schedule. |
+
+### Registering Scheduled Tasks
+
+Inject `Schedule` in an application service provider's `boot()` method:
+
+```php
+use YasserElgammal\Green\Scheduling\Schedule;
+use YasserElgammal\Green\Support\ServiceProvider;
+
+final class AppScheduleServiceProvider extends ServiceProvider
+{
+    public function boot(): void
+    {
+        $schedule = $this->app->make(Schedule::class);
+
+        $schedule->command('view:clear')
+            ->dailyAt('03:00')
+            ->timezone('Africa/Cairo')
+            ->withoutOverlapping()
+            ->description('Clear compiled Twig templates');
     }
 }
 ```

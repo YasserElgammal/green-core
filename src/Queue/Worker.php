@@ -3,7 +3,10 @@ declare(strict_types=1);
 
 namespace YasserElgammal\Green\Queue;
 
+use RuntimeException;
 use YasserElgammal\Green\Queue\Contracts\JobInterface;
+use YasserElgammal\Green\Queue\Contracts\LeasedQueueDriverInterface;
+use YasserElgammal\Green\Queue\Contracts\QuarantineDriverInterface;
 use YasserElgammal\Green\Queue\Contracts\QueueDriverInterface;
 use Throwable;
 
@@ -22,25 +25,68 @@ final class Worker
         string $queue = 'default',
         ?string $connection = null,
     ): bool {
+        return $this->pulse($queue, $connection)->didWork();
+    }
+
+    /**
+     * Execute one worker heartbeat and expose its exact outcome.
+     */
+    public function pulse(
+        string $queue = 'default',
+        ?string $connection = null,
+    ): QueuePulse {
         $driver = $this->manager->connection($connection);
         $raw = $driver->pop($queue);
 
         if ($raw === null) {
-            return false;
+            return new QueuePulse(QueueStatus::IDLE, $queue);
         }
 
         try {
+            return $this->processClaim($driver, $queue, $raw);
+        } catch (LeaseLostException) {
+            return new QueuePulse(QueueStatus::LEASE_LOST, $queue, $raw['id'], $raw['attempts']);
+        }
+    }
+
+    /** @param array{id: string|int, payload: string, attempts: int} $raw */
+    private function processClaim(QueueDriverInterface $driver, string $queue, array $raw): QueuePulse
+    {
+        try {
             $job = $this->manager->decode($raw['payload']);
-            
-            $job->handle();
-            $driver->delete($queue, $raw['id']);
         } catch (Throwable $e) {
-            // For decoding failures, we need to extract maxAttempts/retryDelay safely or use defaults
-            $job = isset($job) ? $job : null;
-            $this->handleFailure($driver, $queue, $raw, $job, $e);
+            return $this->recover($driver, $queue, $raw, null, $e, 1);
         }
 
-        return true;
+        $maxAttempts = max(1, $job->maxAttempts());
+        if ($raw['attempts'] > $maxAttempts) {
+            return $this->recover(
+                $driver,
+                $queue,
+                $raw,
+                $job,
+                new RuntimeException('The job exhausted its attempts before it could be acknowledged.'),
+                $maxAttempts,
+            );
+        }
+
+        try {
+            $job->handle();
+        } catch (Throwable $e) {
+            return $this->recover($driver, $queue, $raw, $job, $e, $maxAttempts);
+        }
+
+        // Acknowledgement is deliberately outside the recovery block. If storage
+        // is unavailable after successful work, the lease is left intact instead
+        // of treating a completed job as an application failure.
+        $this->acknowledge($driver, $queue, $raw);
+
+        return new QueuePulse(
+            QueueStatus::COMPLETED,
+            $queue,
+            $raw['id'],
+            $raw['attempts'],
+        );
     }
 
     /**
@@ -53,9 +99,12 @@ final class Worker
         int $maxJobs = 0,
     ): void {
         $processed = 0;
+        $this->installSignalHandlers();
 
         while (!$this->shouldStop) {
-            if (!$this->processNext($queue, $connection)) {
+            $pulse = $this->pulse($queue, $connection);
+
+            if (!$pulse->didWork()) {
                 sleep($sleep);
                 continue;
             }
@@ -74,26 +123,90 @@ final class Worker
         $this->shouldStop = true;
     }
 
-    private function handleFailure(
+    private function recover(
         QueueDriverInterface $driver,
         string $queue,
         array $raw,
         ?JobInterface $job,
-        Throwable $e
-    ): void {
-        // Defaults if job decoding failed
-        $maxAttempts = $job ? $job->maxAttempts() : 1;
-        $retryDelay = $job ? $job->retryDelay() : 0;
-
+        Throwable $e,
+        int $maxAttempts,
+    ): QueuePulse {
         if ($raw['attempts'] >= $maxAttempts) {
-            // Discard job (delete it)
-            $driver->delete($queue, $raw['id']);
-            
-            // In a real system, you'd log this or move to a failed_jobs table
-            // For now, Green just discards it.
+            if ($driver instanceof QuarantineDriverInterface) {
+                $quarantineId = $driver->quarantine(
+                    $queue,
+                    $raw,
+                    $e,
+                    $job !== null ? $job::class : $this->payloadType($raw['payload']),
+                );
+
+                return new QueuePulse(
+                    QueueStatus::QUARANTINED,
+                    $queue,
+                    $raw['id'],
+                    $raw['attempts'],
+                    quarantineId: $quarantineId,
+                );
+            }
+
+            $this->acknowledge($driver, $queue, $raw);
+
+            return new QueuePulse(
+                QueueStatus::DISCARDED,
+                $queue,
+                $raw['id'],
+                $raw['attempts'],
+            );
+        }
+
+        $retryDelay = max(0, $job?->retryDelay() ?? 0);
+        if ($driver instanceof LeasedQueueDriverInterface) {
+            $driver->release($queue, $raw['id'], $retryDelay, $raw['attempts']);
         } else {
-            // Release back to the queue for retry
             $driver->release($queue, $raw['id'], $retryDelay);
+        }
+
+        return new QueuePulse(
+            QueueStatus::DEFERRED,
+            $queue,
+            $raw['id'],
+            $raw['attempts'],
+            nextAttemptIn: $retryDelay,
+        );
+    }
+
+    /** @param array{id: string|int, attempts: int} $raw */
+    private function acknowledge(QueueDriverInterface $driver, string $queue, array $raw): void
+    {
+        if ($driver instanceof LeasedQueueDriverInterface) {
+            $driver->delete($queue, $raw['id'], $raw['attempts']);
+        } else {
+            $driver->delete($queue, $raw['id']);
+        }
+    }
+
+    private function payloadType(string $payload): string
+    {
+        try {
+            $decoded = json_decode($payload, true, 512, JSON_THROW_ON_ERROR);
+            return is_string($decoded['class'] ?? null) ? $decoded['class'] : 'unreadable-payload';
+        } catch (Throwable) {
+            return 'unreadable-payload';
+        }
+    }
+
+    private function installSignalHandlers(): void
+    {
+        if (!function_exists('pcntl_async_signals') || !function_exists('pcntl_signal')) {
+            return;
+        }
+
+        pcntl_async_signals(true);
+
+        foreach (['SIGTERM', 'SIGINT'] as $signalName) {
+            if (defined($signalName)) {
+                pcntl_signal(constant($signalName), fn () => $this->stop());
+            }
         }
     }
 }

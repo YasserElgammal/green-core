@@ -20,12 +20,16 @@ use YasserElgammal\Green\Console\Commands\{
     RouteClearCommand,
     PublishConfigCommand,
     QueueWorkCommand,
+    QueueQuarantineCommand,
+    QueueReviveCommand,
     SeedCommand,
     TranslationClearCommand,
     ConfigCacheCommand,
     ConfigClearCommand,
     ConfigShowCommand,
     ViewClearCommand,
+    ScheduleRunCommand,
+    ScheduleListCommand,
 };
 
 class Kernel
@@ -50,12 +54,16 @@ class Kernel
         RouteClearCommand::class,
         PublishConfigCommand::class,
         QueueWorkCommand::class,
+        QueueQuarantineCommand::class,
+        QueueReviveCommand::class,
         SeedCommand::class,
         TranslationClearCommand::class,
         ConfigCacheCommand::class,
         ConfigClearCommand::class,
         ConfigShowCommand::class,
         ViewClearCommand::class,
+        ScheduleRunCommand::class,
+        ScheduleListCommand::class,
     ];
 
     protected \YasserElgammal\Green\Application $app;

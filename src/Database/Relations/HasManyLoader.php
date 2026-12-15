@@ -29,7 +29,7 @@ class HasManyLoader implements RelationLoader
         $parentIds = array_values(
             array_unique(
                 array_filter(
-                    array_map(fn(Model $m) => $m->get($localKey), $models),
+                    array_map(fn(Model $m) => $m->getRaw($localKey), $models),
                     fn($id) => $id !== null
                 )
             )
@@ -57,19 +57,19 @@ class HasManyLoader implements RelationLoader
         $rows = $qb->executeQuery()->fetchAllAssociative();
 
         // ── Hydrate related rows into Model instances ────────────────────────
-        $related = array_map(fn($row) => (clone $relatedBlueprint)->fill($row), $rows);
+        $related = array_map(fn($row) => (clone $relatedBlueprint)->fillRaw($row)->syncOriginal(), $rows);
 
         // ── Group related models by foreign_key → parent local_key ───────────
         $grouped = [];
         foreach ($related as $relatedModel) {
-            $parentId = $relatedModel->get($foreignKey);
+            $parentId = $relatedModel->getRaw($foreignKey);
             $grouped[$parentId][] = $relatedModel;
         }
 
         // ── Attach grouped results to parent models ──────────────────────────
         foreach ($models as $model) {
-            $id              = $model->get($localKey);
-            $model->$relation = $grouped[$id] ?? [];
+            $id              = $model->getRaw($localKey);
+            $model->setRelation($relation, $grouped[$id] ?? []);
         }
 
         return $models;
@@ -78,7 +78,7 @@ class HasManyLoader implements RelationLoader
     private function attachEmpty(array $models, string $relation): array
     {
         foreach ($models as $model) {
-            $model->$relation = [];
+            $model->setRelation($relation, []);
         }
         return $models;
     }
